@@ -15,6 +15,12 @@ let args = CommandLine.arguments
 let seconds = args.count > 1 ? Double(args[1]) ?? 20 : 20
 let outDir = args.count > 2 ? args[2] : "/tmp"
 let port = UInt16(args.count > 3 ? Int(args[3]) ?? 9944 : 9944)
+// optional: save the received video as [u32 length][Annex-B access unit]... for decoder tests
+let dumpHandle: FileHandle? = {
+    guard args.count > 4 else { return nil }
+    FileManager.default.createFile(atPath: args[4], contents: nil)
+    return FileHandle(forWritingAtPath: args[4])
+}()
 let eyeW: UInt32 = 1680, eyeH: UInt32 = 1760
 
 func nowNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
@@ -45,7 +51,7 @@ var hello = W(); hello.u32(2); hello.u32(eyeW); hello.u32(eyeH); hello.f32(72); 
 
 let statLock = NSLock()
 var sentAt = [UInt64: UInt64]()
-var frames = 0, bytes = 0, latSum = 0.0, keyframes = 0, decoded = 0, decodeErrors = 0
+var frames = 0, bytes = 0, latSum = 0.0, keyframes = 0, decoded = 0, decodeErrors = 0, decodedTotal = 0
 var lastW = 0, lastH = 0, lastFlags: UInt32 = 0
 
 // tracking at 72 Hz, head turning 20 degrees/s around Y
@@ -129,10 +135,24 @@ func decode(_ bits: [UInt8], key: Bool, frameNo: Int) {
         statLock.lock()
         if status != noErr || image == nil { decodeErrors += 1; statLock.unlock(); return }
         decoded += 1
+        decodedTotal += 1
         statLock.unlock()
         if let image, frameNo == 1 || frameNo == 72 || frameNo % 360 == 0 { savePNG(image, "fakequest_frame_\(frameNo).png") }
     }
 }
+
+// FEEDBACK like the Quest app, 10 times a second; FAKE_DECODE_MS pretends a slow decoder to exercise the adaptive bitrate
+let fakeDecode = Float(ProcessInfo.processInfo.environment["FAKE_DECODE_MS"] ?? "") ?? 6
+Thread {
+    var lastDecoded = 0
+    while true {
+        usleep(100_000)
+        statLock.lock(); let d = decodedTotal; statLock.unlock()
+        var w = W(); w.f32(fakeDecode); w.f32(1.5); w.u32(UInt32(d - lastDecoded)); w.u32(0)
+        lastDecoded = d
+        send(8, w.d)
+    }
+}.start()
 
 // stats printer
 Thread {
@@ -183,6 +203,11 @@ while let h = readExact(8) {
         if let s = sentAt[seq] { latSum += Double(nowNs() - s) / 1e6 }
         lastW = w; lastH = hh; lastFlags = flags
         statLock.unlock()
+        if let dh = dumpHandle {
+            var n = UInt32(len - 128).littleEndian
+            dh.write(Data(bytes: &n, count: 4))
+            dh.write(Data(p[128...]))
+        }
         decode(Array(p[128...]), key: flags & 1 != 0, frameNo: frameNo)
     }
 }

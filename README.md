@@ -51,7 +51,11 @@ To pin a specific Mac instead of discovery: `adb shell setprop debug.macvr.host 
 - `mac/MacVRCore.swift` -> `libmacvr.dylib` - server, BGRA->NV12 (vImage), VideoToolbox HEVC encoding, used by the mod
 - `mac/streamer.swift` - standalone test: renders a wireframe room instead of Minecraft
 - `mac/fakequest.swift` - stands in for the headset on the Mac (decodes, saves PNGs), for testing without a Quest
-- `mac/encbench.swift` - encoder benchmark
+- `mac/encbench.swift` - encoder benchmark (codecs, rate control, per-eye sessions) on a real frame
+- `mac/transcode.swift` - re-encodes a recorded stream at a given bitrate with the streamer's settings
+- `mac/abrtest.swift` - drives libmacvr like the game does (real frames, no Minecraft), for testing the adaptive bitrate
+- `quest/dectest/` - decoder latency test that runs on the Quest (`adb shell`), plays a recorded stream at 72 fps
+  (record one with `fakequest secs outdir port stream.bin`)
 - Vivecraft fork: backend in `common/src/main/java/org/vivecraft/client_vr/provider/macstream/`; on macOS the OpenVR
   provider choice uses it
 
@@ -81,9 +85,29 @@ Headset (`adb shell setprop ...`, then restart the app):
 - `debug.macvr.scale` - per-eye resolution scale, default 1.0
 - `debug.macvr.host` / `debug.macvr.port` - pin the Mac to connect to (default: USB, then Wi-Fi discovery) and the port (9944)
 
-Game: JVM argument `-Dmacvr.bitrate=100` (Mbit/s), environment `MACVR_LISTEN=0.0.0.0` (same as the Wi-Fi setting),
+Game: JVM argument `-Dmacvr.bitrate=150` (Mbit/s, the ceiling of the adaptive bitrate, default 150), environment `MACVR_LISTEN=0.0.0.0` (same as the Wi-Fi setting),
 `MACVR_ADB` (adb path). Stats are logged every 10 s (`MacStream` in latest.log).
+
+## Adaptive bitrate
+
+The bitrate setting is a ceiling. About 10 times a second the headset reports its decode time, transfer time and lost
+frames; the Mac lowers the bitrate by 20 % when decoding takes longer than 11.5 ms, transfers take 6 ms longer than the
+link's baseline, the send queue fills up or frames get lost, and otherwise raises it slowly back to the ceiling. It also
+corrects for the encoder missing its average (it overshoots a lot at low frame rates). The current target is in the stats.
 
 ## Performance (M4 Pro, Quest 3S, USB-C)
 
-72 fps, ~12 ms HEVC encode, ~100 Mbit/s, ~65 ms motion-to-photon (the headset's timewarp hides most of it for head rotation).
+Per frame at 100 Mbit/s: Minecraft renders both eyes + readback ~9-11 ms, HEVC encode ~12.5 ms (H.264 is ~29 ms on the
+M4 Pro, the M4 Pro has no AV1 encoder, per-eye sessions don't help), transfer ~4 ms, Quest decode ~8 ms.
+
+Measured with `dectest` on the Quest 3S, input -> decoded image at 72 fps:
+
+| bitrate | default | `vendor.qti-ext-dec-picture-order.enable` (used) |
+|---|---|---|
+| 50 Mbit/s | 12.1 ms | 7.3 ms |
+| 100 Mbit/s | 16.9 ms | 7.9 ms |
+| 150 Mbit/s | 18.7 ms | 10.5 ms |
+
+`low-latency` and `vendor.qti-ext-dec-low-latency.enable` make no difference. Taking images from the AImageReader only
+once per headset frame loses 5-7 % of them (the decoder's output queue replaces unacquired images), so the app takes them
+in the reader's listener as soon as they are ready.

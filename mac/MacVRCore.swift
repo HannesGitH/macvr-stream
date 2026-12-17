@@ -9,7 +9,7 @@ import Darwin
 import Foundation
 import VideoToolbox
 
-enum Msg: UInt32 { case hello = 1, tracking, video, idrRequest, stats, haptic, audio }
+enum Msg: UInt32 { case hello = 1, tracking, video, idrRequest, stats, haptic, audio, feedback }
 private let trackingSize = 272
 private let viewsOffset = 24  // Tracking.views starts after seq, sampleTime, targetTime
 
@@ -88,7 +88,17 @@ final class MacVRServer {
     static var shared: MacVRServer?
 
     let port: UInt16
-    let bitrate: Int
+    // adaptive bitrate: maxBitrate is the ceiling from the settings, targetBitrate follows the link and the headset's decoder
+    let maxBitrate: Int
+    let minBitrate = 10_000_000
+    var targetBitrate: Int
+    var appliedBitrate = 0          // last AverageBitRate given to the encoder
+    var rateCorrection = 1.0        // compensates the encoder over/undershooting its average
+    var netHistory = [Double]()     // recent transfer times from the headset, the minimum is the link's baseline
+    var lastDecrease: UInt64 = 0
+    var lastReason = ""
+    var abrDropped = 0
+
     let lock = NSCondition()
     // connection
     var fd: Int32 = -1
@@ -106,6 +116,9 @@ final class MacVRServer {
     var encW = 0, encH = 0
     var forceKey = true
     var inFlight = 0
+    // when each tracking message arrived, to report the whole time spent on the Mac
+    var trackingArrival = [(UInt64, UInt64)](repeating: (0, 0), count: 256)
+    var statGame = 0.0
     var frameId = UInt64(Date().timeIntervalSince1970 * 1000) * 100
     var convInfo = vImage_ARGBToYpCbCr()
     // stats
@@ -115,7 +128,8 @@ final class MacVRServer {
 
     init(port: UInt16, bitrateMbps: Int) {
         self.port = port
-        self.bitrate = bitrateMbps * 1_000_000
+        self.maxBitrate = bitrateMbps * 1_000_000
+        self.targetBitrate = min(maxBitrate, 100_000_000)
         var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240, YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
         vImageConvert_ARGBToYpCbCr_GenerateConversion(kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2, &range, &convInfo, kvImageARGB8888, kvImage420Yp8_CbCr8, 0)
     }
@@ -276,10 +290,14 @@ final class MacVRServer {
             case .tracking where p.count >= trackingSize:
                 lock.lock()
                 latest = Array(p[0..<trackingSize]); latestSeq = le64(p, 0)
+                trackingArrival[Int(latestSeq % 256)] = (latestSeq, nowNs())
                 lock.broadcast()
                 lock.unlock()
             case .idrRequest:
                 lock.lock(); forceKey = true; lock.unlock()
+            case .feedback where p.count >= 16:
+                onFeedback(decode: Double(Float(bitPattern: le32(p, 0))), network: Double(Float(bitPattern: le32(p, 4))),
+                           frames: Int(le32(p, 8)), lost: Int(le32(p, 12)))
             case .stats:
                 lock.lock(); questStats = String(decoding: p, as: UTF8.self); lock.unlock()
             default: break
@@ -290,6 +308,52 @@ final class MacVRServer {
         lock.broadcast()
         lock.unlock()
         close(cfd)
+    }
+
+    /// what the encoder should be asked for, lock held or not needed
+    func effectiveBitrate() -> Int {
+        let b = Int(Double(targetBitrate) * rateCorrection)
+        // only change the encoder for differences above 3 %, it resets parts of its rate control each time
+        return appliedBitrate > 0 && abs(b - appliedBitrate) < appliedBitrate / 33 ? appliedBitrate : b
+    }
+
+    /// bytes queued in the socket but not sent yet
+    func unsentBytes() -> Int {
+        lock.lock(); let cfd = fd; lock.unlock()
+        guard cfd >= 0 else { return 0 }
+        var v: Int32 = 0
+        var len = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(cfd, SOL_SOCKET, SO_NWRITE, &v, &len) == 0 ? Int(v) : 0
+    }
+
+    /// adaptive bitrate, ~10 times a second: down 20 % when the headset decodes too slowly, transfers take longer than the
+    /// link's baseline, the send queue fills up or frames get lost; otherwise slowly back up to the maximum
+    func onFeedback(decode: Double, network: Double, frames: Int, lost: Int) {
+        let unsent = unsentBytes()
+        lock.lock(); defer { lock.unlock() }
+        let now = nowNs()
+        if frames > 0 && network > 0 {
+            netHistory.append(network)
+            if netHistory.count > 50 { netHistory.removeFirst() }
+        }
+        let base = netHistory.min() ?? network
+        let avgFrameBytes = Double(targetBitrate) / 8 / Double(max(hz, 30))
+        var reason = ""
+        if frames > 0 && decode > 11.5 { reason = String(format: "decode %.1f ms", decode) }
+        else if netHistory.count >= 10 && network > base + 6 { reason = String(format: "network %.1f ms (base %.1f)", network, base) }
+        else if Double(unsent) > avgFrameBytes * 1.5 { reason = "send queue \(unsent / 1024) KB" }
+        else if lost > 1 { reason = "\(lost) frames lost on the headset" }
+        else if abrDropped > 1 { reason = "encoder busy" }
+        abrDropped = 0
+        if !reason.isEmpty {
+            if now - lastDecrease > 300_000_000 {
+                targetBitrate = max(minBitrate, Int(Double(targetBitrate) * 0.8))
+                lastDecrease = now
+                lastReason = reason
+            }
+        } else if now - lastDecrease > 2_000_000_000 {
+            targetBitrate = min(maxBitrate, targetBitrate + maxBitrate / 50)
+        }
     }
 
     func send(_ type: Msg, _ payload: [UInt8]) {
@@ -325,11 +389,15 @@ final class MacVRServer {
                                          encoderSpecification: spec as CFDictionary, imageBufferAttributes: src as CFDictionary,
                                          compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr,
               let enc = s else { return nil }
+        lock.lock()
+        let startBitrate = Int(Double(targetBitrate) * rateCorrection)
+        appliedBitrate = startBitrate
+        lock.unlock()
         let props: [CFString: Any] = [
             kVTCompressionPropertyKey_RealTime: true,
             kVTCompressionPropertyKey_AllowFrameReordering: false,
             kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_HEVC_Main_AutoLevel,
-            kVTCompressionPropertyKey_AverageBitRate: bitrate,
+            kVTCompressionPropertyKey_AverageBitRate: startBitrate,
             kVTCompressionPropertyKey_ExpectedFrameRate: hz,
             kVTCompressionPropertyKey_MaxKeyFrameInterval: 100_000,
             kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: true,
@@ -347,7 +415,8 @@ final class MacVRServer {
     func submit(_ pixels: UnsafeRawPointer, _ w: Int, _ h: Int, _ rowBytes: Int, _ tracking: UnsafeRawPointer, _ flags: UInt32) -> Int32 {
         lock.lock()
         guard connected else { lock.unlock(); return -1 }
-        if inFlight >= 2 { statDropped += 1; lock.unlock(); return 0 }
+        if inFlight >= 2 { statDropped += 1; abrDropped += 1; lock.unlock(); return 0 }
+        let newBitrate = effectiveBitrate() != appliedBitrate ? effectiveBitrate() : 0
         let key = forceKey
         forceKey = false
         inFlight += 1
@@ -359,6 +428,10 @@ final class MacVRServer {
             encW = w; encH = h
         }
         guard let enc = encoder, let pool = VTCompressionSessionGetPixelBufferPool(enc) else { finish(0, 0, 0); return 0 }
+        if newBitrate > 0 {
+            VTSessionSetProperty(enc, key: kVTCompressionPropertyKey_AverageBitRate, value: newBitrate as CFNumber)
+            lock.lock(); appliedBitrate = newBitrate; lock.unlock()
+        }
         var pbOut: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut)
         guard let pb = pbOut else { finish(0, 0, 0); return 0 }
@@ -377,6 +450,12 @@ final class MacVRServer {
         let fid = frameId
         frameId += 1
         let trackingBytes = [UInt8](UnsafeRawBufferPointer(start: tracking, count: trackingSize))
+        let seq = le64(trackingBytes, 0)
+        lock.lock()
+        let arrival = trackingArrival[Int(seq % 256)]
+        lock.unlock()
+        // tracking arrived -> image handed to us: waiting for the game, rendering, readback
+        let tArr = arrival.0 == seq && arrival.1 > 0 && arrival.1 < t0 ? arrival.1 : t0
         let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
         let st = VTCompressionSessionEncodeFrame(enc, imageBuffer: pb, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
                                                  duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [self] status, _, sb in
@@ -387,29 +466,36 @@ final class MacVRServer {
             header.u64(fid)
             header.u64(le64(trackingBytes, 0))
             header.u32((notSync ? 0 : 1) | (flags & ~1))
-            header.u32(UInt32((t1 - t0) / 1000))
-            header.u32(UInt32((t2 - t1) / 1000))
-            header.u32(UInt32((nowNs() - t0) / 1000))
+            header.u32(UInt32((t0 - tArr) / 1000))       // macRenderUs: game wait + render + readback
+            header.u32(UInt32((t2 - t1) / 1000))         // macEncodeUs
+            header.u32(UInt32((nowNs() - tArr) / 1000))  // macTotalUs: tracking arrived -> sent
             header.d += trackingBytes[viewsOffset..<(viewsOffset + 88)]
             header.u32(UInt32(w)); header.u32(UInt32(h))
             header.d += bits
             send(.video, header.d)
-            finish(bits.count, Double(t1 - t0) / 1e6, Double(t2 - t1) / 1e6)
+            finish(bits.count, Double(t1 - t0) / 1e6, Double(t2 - t1) / 1e6, Double(t0 - tArr) / 1e6)
         }
         if st != noErr { finish(0, 0, 0); return 0 }
         return 1
     }
 
-    func finish(_ size: Int, _ convert: Double, _ encode: Double) {
+    func finish(_ size: Int, _ convert: Double, _ encode: Double, _ game: Double = 0) {
         lock.lock()
         inFlight -= 1
-        if size > 0 { statFrames += 1; statBytes += size; statConvert += convert; statEncode += encode }
+        if size > 0 { statFrames += 1; statBytes += size; statConvert += convert; statEncode += encode; statGame += game }
         let now = nowNs()
         if now - statStart >= 1_000_000_000 {
             let secs = Double(now - statStart) / 1e9, n = Double(max(statFrames, 1))
-            macStats = String(format: "mac: %.0f fps sent, %d dropped | %.0f Mbit/s | convert %.1f ms | encode %.1f ms",
-                              Double(statFrames) / secs, statDropped, Double(statBytes) * 8 / 1e6 / secs, statConvert / n, statEncode / n)
-            statFrames = 0; statBytes = 0; statConvert = 0; statEncode = 0; statDropped = 0; statStart = now
+            let actual = Double(statBytes) * 8 / secs
+            // the encoder doesn't hit its average exactly (far off at low frame rates): steer it towards the target
+            if statFrames > 10 && actual > 0 && appliedBitrate > 0 {
+                rateCorrection = min(1.5, max(0.3, rateCorrection * (Double(targetBitrate) / actual).squareRoot()))
+            }
+            let recent = now - lastDecrease < 3_000_000_000 ? " (lowered: \(lastReason))" : ""
+            macStats = String(format: "mac: %.0f fps sent, %d dropped | %.0f Mbit/s, target %d of max %d%@ | game %.1f ms | convert %.1f ms | encode %.1f ms",
+                              Double(statFrames) / secs, statDropped, actual / 1e6, targetBitrate / 1_000_000, maxBitrate / 1_000_000, recent as NSString,
+                              statGame / n, statConvert / n, statEncode / n)
+            statFrames = 0; statBytes = 0; statConvert = 0; statEncode = 0; statGame = 0; statDropped = 0; statStart = now
         }
         lock.broadcast()
         lock.unlock()

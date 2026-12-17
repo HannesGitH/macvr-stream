@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -159,6 +160,28 @@ static struct {
 struct FrameMeta { proto::VideoHeader hdr; int64_t arrival; uint32_t bytes; };
 static std::mutex metaMu;
 static FrameMeta meta[256];
+static int64_t decodedAt[256];   // when the decoder output each frame (XrTime), by frameId % 256
+static uint64_t decodedId[256];
+
+// ---------------------------------------------------------------- decoded images
+// Decoded images are taken from the AImageReader as soon as they are ready (listener thread) and queued here. Taking them
+// only once per headset frame loses images: the decoder's output queue replaces an image that wasn't acquired in time.
+static std::mutex imgMu;
+static std::deque<std::pair<AImage*, AImageReader*>> pending;  // oldest first
+static uint32_t imagesLost = 0;                                 // dropped from a too long queue, for feedback/stats
+
+static void onImageAvailable(void*, AImageReader* r) {
+    for (;;) {
+        AImage* im = nullptr;
+        if (AImageReader_acquireNextImage(r, &im) != AMEDIA_OK || !im) return;
+        std::lock_guard<std::mutex> l(imgMu);
+        pending.push_back({im, r});
+        while (pending.size() > 3) { AImage_delete(pending.front().first); pending.pop_front(); imagesLost++; }
+    }
+}
+
+// feedback for the Mac's adaptive bitrate, accumulated between Feedback messages
+static struct { double decSum = 0, netSum = 0; int decN = 0, netN = 0; } fb;
 
 // ---------------------------------------------------------------- decoder
 static struct {
@@ -182,10 +205,12 @@ static struct {
         w = w_;
         h = h_;
         AImageReader* r = nullptr;
-        if (AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 5, &r) != AMEDIA_OK) {
+        if (AImageReader_newWithUsage(w, h, AIMAGE_FORMAT_PRIVATE, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, 8, &r) != AMEDIA_OK) {
             LOGE("AImageReader_newWithUsage failed");
             return false;
         }
+        static AImageReader_ImageListener listener{nullptr, onImageAvailable};
+        AImageReader_setImageListener(r, &listener);
         ANativeWindow* win = nullptr;
         AImageReader_getWindow(r, &win);
         std::string name = prop("debug.macvr.decoder", "c2.qti.hevc.decoder");
@@ -199,6 +224,8 @@ static struct {
         AMediaFormat_setBuffer(f, "csd-0", csd.data(), csd.size());
         AMediaFormat_setInt32(f, "low-latency", 1);
         AMediaFormat_setInt32(f, "vendor.qti-ext-dec-low-latency.enable", 1);
+        // output in decode order: without it the Qualcomm decoder holds every frame for ~9 ms more (measured, dectest)
+        AMediaFormat_setInt32(f, "vendor.qti-ext-dec-picture-order.enable", 1);
         AMediaFormat_setInt32(f, "priority", 0);
         AMediaFormat_setInt32(f, AMEDIAFORMAT_KEY_MAX_INPUT_SIZE, 8 << 20);
         media_status_t st = AMediaCodec_configure(codec, f, win, nullptr, 0);
@@ -215,6 +242,14 @@ static struct {
                 AMediaCodecBufferInfo info;
                 ssize_t i = AMediaCodec_dequeueOutputBuffer(codec, &info, 10000);
                 if (i >= 0) {
+                    {
+                        std::lock_guard<std::mutex> l(metaMu);
+                        uint64_t fid = (uint64_t)info.presentationTimeUs;
+                        decodedAt[fid % 256] = nowXr();
+                        decodedId[fid % 256] = fid;
+                        const FrameMeta& fm = meta[fid % 256];
+                        if (fm.hdr.frameId == fid) { fb.decSum += (double)(decodedAt[fid % 256] - fm.arrival) / 1e6; fb.decN++; }
+                    }
                     AMediaCodec_releaseOutputBuffer(codec, (size_t)i, info.size > 0);
                 } else if (i == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
                     AMediaFormat* of = AMediaCodec_getOutputFormat(codec);
@@ -825,16 +860,32 @@ static void releaseHeld(Held& h) {
 static struct {
     int64_t start = 0;
     int xrFrames = 0, newFrames = 0;
-    double m2pSum = 0, m2pMax = 0, netSum = 0, macSum = 0, decSum = 0;
+    double m2pSum = 0, m2pMax = 0, netSum = 0, macSum = 0, gameSum = 0, decSum = 0, waitSum = 0;
+    int skipped = 0;
     uint64_t lastRx = 0;
 } st;
 
-// picks up the newest decoded frame, if any; returns true when there is one
+static int backlogFrames = 0;
+
+// takes the next decoded frame, if any; returns true when there is one. One per headset frame, oldest first, evens out
+// frames that arrive bunched together; a backlog that persists is dropped so it doesn't add latency for good.
 static bool pollNewImage(XrTime displayTime) {
     AImageReader* r = dec.reader.load();
     if (!r) return false;
     AImage* img = nullptr;
-    if (AImageReader_acquireLatestImage(r, &img) != AMEDIA_OK || !img) return false;
+    {
+        std::lock_guard<std::mutex> l(imgMu);
+        while (!pending.empty() && pending.front().second != r) { AImage_delete(pending.front().first); pending.pop_front(); }  // decoder restarted
+        while (pending.size() > 2) { AImage_delete(pending.front().first); pending.pop_front(); st.skipped++; imagesLost++; }
+        if (pending.size() == 2) {
+            if (++backlogFrames > 36) { AImage_delete(pending.front().first); pending.pop_front(); st.skipped++; imagesLost++; backlogFrames = 0; }
+        } else {
+            backlogFrames = 0;
+        }
+        if (pending.empty()) return false;
+        img = pending.front().first;
+        pending.pop_front();
+    }
     int64_t ts = 0;
     AImage_getTimestamp(img, &ts);
     uint64_t fid = (uint64_t)(ts / 1000);
@@ -874,12 +925,46 @@ static bool pollNewImage(XrTime displayTime) {
         st.m2pSum += m2p;
         st.m2pMax = std::max(st.m2pMax, m2p);
         st.macSum += m.hdr.macTotalUs / 1000.0;
-        st.netSum += (double)(m.arrival - s.sample) / 1e6 - m.hdr.macTotalUs / 1000.0;
-        st.decSum += (double)(nowXr() - m.arrival) / 1e6;
+        double netMs = (double)(m.arrival - s.sample) / 1e6 - m.hdr.macTotalUs / 1000.0;
+        st.netSum += netMs;
+        {
+            std::lock_guard<std::mutex> l(metaMu);
+            fb.netSum += netMs;
+            fb.netN++;
+        }
+        st.gameSum += m.hdr.macRenderUs / 1000.0;
+        int64_t decoded = m.arrival;
+        {
+            std::lock_guard<std::mutex> l(metaMu);
+            if (decodedId[fid % 256] == fid) decoded = decodedAt[fid % 256];
+        }
+        st.decSum += (double)(decoded - m.arrival) / 1e6;
+        st.waitSum += (double)(nowXr() - decoded) / 1e6;
         double err = (double)(displayTime - s.target);  // >0: shown later than predicted for
         lookaheadNs = std::clamp(lookaheadNs + 0.1 * err, 0.0, 100e6);
     }
     return true;
+}
+
+static void feedbackTick() {
+    static int64_t last = 0;
+    int64_t t = monoNs();
+    if (t - last < 100000000LL || !net.connected) return;
+    last = t;
+    proto::Feedback f{};
+    {
+        std::lock_guard<std::mutex> l(metaMu);
+        f.decodeMs = fb.decN ? (float)(fb.decSum / fb.decN) : 0;
+        f.networkMs = fb.netN ? (float)(fb.netSum / fb.netN) : 0;
+        f.frames = (uint32_t)fb.decN;
+        fb = {};
+    }
+    {
+        std::lock_guard<std::mutex> l(imgMu);
+        f.lost = imagesLost;
+        imagesLost = 0;
+    }
+    net.send(proto::FEEDBACK, &f, sizeof f);
 }
 
 static void statsTick() {
@@ -891,10 +976,10 @@ static void statsTick() {
     int nf = std::max(st.newFrames, 1);
     char line[512];
     snprintf(line, sizeof line,
-             "quest: %d new / %d headset frames | motion-to-photon %.1f ms avg, %.1f max | network %.1f ms, mac %.1f ms, "
-             "decode+wait %.1f ms | lookahead %.1f ms | %.0f Mbit/s",
-             st.newFrames, st.xrFrames, st.m2pSum / nf, st.m2pMax, st.netSum / nf, st.macSum / nf, st.decSum / nf,
-             lookaheadNs / 1e6, (double)(rx - st.lastRx) * 8 / 1e6 / secs);
+             "quest: %d new / %d headset frames, %d skipped | motion-to-photon %.1f ms avg, %.1f max | network %.1f ms, "
+             "mac %.1f ms (game %.1f) | decode %.1f ms, wait %.1f ms | lookahead %.1f ms | %.0f Mbit/s",
+             st.newFrames, st.xrFrames, st.skipped, st.m2pSum / nf, st.m2pMax, st.netSum / nf, st.macSum / nf,
+             st.gameSum / nf, st.decSum / nf, st.waitSum / nf, lookaheadNs / 1e6, (double)(rx - st.lastRx) * 8 / 1e6 / secs);
     LOGI("%s", line);
     net.send(proto::STATS, line, (uint32_t)strlen(line));
     st = {};
@@ -965,6 +1050,7 @@ static void renderFrame() {
     ei.layers = layers;
     XR(xrEndFrame(g.sess, &ei));
     statsTick();
+    feedbackTick();
 }
 
 static void pollXrEvents() {

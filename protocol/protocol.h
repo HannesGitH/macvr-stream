@@ -17,6 +17,7 @@ enum MsgType : uint32_t {
     STATS = 5,        // Quest -> Mac: UTF-8 text, once per second
     HAPTIC = 6,       // Mac -> Quest: Haptic
     AUDIO = 7,        // Mac -> Quest: AudioHeader followed by interleaved signed 16 bit PCM
+    FEEDBACK = 8,     // Quest -> Mac: Feedback, ~10 times a second, drives the adaptive bitrate
 };
 
 struct MsgHeader { uint32_t type; uint32_t length; };
@@ -52,12 +53,19 @@ struct VideoHeader {
     uint64_t frameId;      // strictly increasing, used as decoder timestamp (microseconds)
     uint64_t trackingSeq;  // Tracking.seq the frame was rendered for
     uint32_t flags;
-    uint32_t macRenderUs;  // time to render the frame on the Mac
+    uint32_t macRenderUs;  // Mac: tracking arrived -> image handed to the encoder (waiting for the game, rendering, readback)
     uint32_t macEncodeUs;  // time to encode it
-    uint32_t macTotalUs;   // Tracking received -> VIDEO sent, on the Mac
+    uint32_t macTotalUs;   // Mac: tracking arrived -> VIDEO sent
     View views[2];         // the exact views the frame was rendered with
     uint32_t width;        // size of the side-by-side image (both eyes)
     uint32_t height;
+};
+
+struct Feedback {
+    float decodeMs;    // average decoder time (input -> output) since the last Feedback
+    float networkMs;   // average Quest -> Mac -> Quest transfer time, excluding time spent on the Mac
+    uint32_t frames;   // frames decoded since the last Feedback
+    uint32_t lost;     // frames dropped on the Quest (backlog) since the last Feedback
 };
 
 struct AudioHeader { uint32_t sampleRate; uint32_t channels; uint32_t frames; };

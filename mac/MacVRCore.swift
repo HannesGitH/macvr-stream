@@ -1,0 +1,401 @@
+// libmacvr: the Mac side of the stream as a library for Vivecraft (called through Java FFM).
+// The game calls macvr_wait_tracking() at the start of a frame and macvr_submit() with the
+// rendered side-by-side image at the end; this library runs the TCP server, converts to NV12,
+// encodes HEVC with VideoToolbox and sends the frames. Protocol: ../protocol/protocol.h
+import Accelerate
+import CoreMedia
+import CoreVideo
+import Darwin
+import Foundation
+import VideoToolbox
+
+enum Msg: UInt32 { case hello = 1, tracking, video, idrRequest, stats, haptic }
+private let trackingSize = 272
+private let viewsOffset = 24  // Tracking.views starts after seq, sampleTime, targetTime
+
+private func nowNs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) }
+
+private struct Writer {
+    var d = [UInt8]()
+    mutating func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d += $0 } }
+    mutating func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { d += $0 } }
+    mutating func f32(_ v: Float) { u32(v.bitPattern) }
+}
+
+private func le32(_ b: [UInt8], _ o: Int) -> UInt32 { b.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: o, as: UInt32.self)) } }
+private func le64(_ b: [UInt8], _ o: Int) -> UInt64 { b.withUnsafeBytes { UInt64(littleEndian: $0.loadUnaligned(fromByteOffset: o, as: UInt64.self)) } }
+
+private func writeAll(_ fd: Int32, _ b: UnsafeRawBufferPointer) -> Bool {
+    var off = 0
+    while off < b.count {
+        let n = Darwin.send(fd, b.baseAddress! + off, b.count - off, 0)
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { return false }
+        off += n
+    }
+    return true
+}
+
+private func readExact(_ fd: Int32, _ count: Int) -> [UInt8]? {
+    var buf = [UInt8](repeating: 0, count: count)
+    var off = 0
+    while off < count {
+        let n = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + off, count - off, 0) }
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { return nil }
+        off += n
+    }
+    return buf
+}
+
+private func annexB(_ sb: CMSampleBuffer, keyframe: Bool) -> [UInt8] {
+    var out = [UInt8]()
+    let sc: [UInt8] = [0, 0, 0, 1]
+    var nalLen: Int32 = 4
+    if let fmt = CMSampleBufferGetFormatDescription(sb) {
+        var count = 0
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil,
+                                                           parameterSetCountOut: &count, nalUnitHeaderLengthOut: &nalLen)
+        if keyframe {
+            for i in 0..<count {
+                var ptr: UnsafePointer<UInt8>?
+                var size = 0
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: i, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size,
+                                                                   parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil)
+                if let ptr { out += sc; out += UnsafeBufferPointer(start: ptr, count: size) }
+            }
+        }
+    }
+    guard let bb = CMSampleBufferGetDataBuffer(sb) else { return out }
+    let total = CMBlockBufferGetDataLength(bb)
+    var data = [UInt8](repeating: 0, count: total)
+    _ = data.withUnsafeMutableBytes { CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: total, destination: $0.baseAddress!) }
+    var o = 0
+    let L = Int(nalLen)
+    while o + L <= total {
+        var n = 0
+        for i in 0..<L { n = (n << 8) | Int(data[o + i]) }
+        o += L
+        guard n > 0, o + n <= total else { break }
+        out += sc
+        out += data[o..<(o + n)]
+        o += n
+    }
+    return out
+}
+
+final class MacVRServer {
+    static var shared: MacVRServer?
+
+    let port: UInt16
+    let bitrate: Int
+    let lock = NSCondition()
+    // connection
+    var fd: Int32 = -1
+    var connected = false
+    let sendLock = NSLock()
+    // headset info
+    var eyeW = 0, eyeH = 0
+    var hz: Float = 72
+    // tracking
+    var latest: [UInt8]?
+    var latestSeq: UInt64 = 0
+    var handedOutSeq: UInt64 = 0
+    // encoder
+    var encoder: VTCompressionSession?
+    var encW = 0, encH = 0
+    var forceKey = true
+    var inFlight = 0
+    var frameId = UInt64(Date().timeIntervalSince1970 * 1000) * 100
+    var convInfo = vImage_ARGBToYpCbCr()
+    // stats
+    var questStats = ""
+    var statFrames = 0, statBytes = 0, statConvert = 0.0, statEncode = 0.0, statDropped = 0, statStart = nowNs()
+    var macStats = ""
+
+    init(port: UInt16, bitrateMbps: Int) {
+        self.port = port
+        self.bitrate = bitrateMbps * 1_000_000
+        var range = vImage_YpCbCrPixelRange(Yp_bias: 16, CbCr_bias: 128, YpRangeMax: 235, CbCrRangeMax: 240, YpMax: 235, YpMin: 16, CbCrMax: 240, CbCrMin: 16)
+        vImageConvert_ARGBToYpCbCr_GenerateConversion(kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2, &range, &convInfo, kvImageARGB8888, kvImage420Yp8_CbCr8, 0)
+    }
+
+    func start() -> Bool {
+        signal(SIGPIPE, SIG_IGN)
+        let lfd = socket(AF_INET, SOCK_STREAM, 0)
+        var yes: Int32 = 1
+        setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        let listenAddr = ProcessInfo.processInfo.environment["MACVR_LISTEN"] ?? "127.0.0.1"
+        inet_pton(AF_INET, listenAddr, &addr.sin_addr)
+        let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        guard ok == 0, listen(lfd, 4) == 0 else { close(lfd); return false }
+        Thread { self.acceptLoop(lfd) }.start()
+        Thread { self.adbLoop() }.start()
+        return true
+    }
+
+    // keeps "adb reverse" in place so the headset can reach us over USB, also after replugging the cable
+    func adbLoop() {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [ProcessInfo.processInfo.environment["MACVR_ADB"], home + "/Library/Android/sdk/platform-tools/adb",
+                          "/opt/homebrew/bin/adb", "/usr/local/bin/adb"].compactMap { $0 }
+        guard let adb = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0) }) else { return }
+        while true {
+            lock.lock(); let c = connected; lock.unlock()
+            if !c {
+                // set up the tunnel on every attached device, so a phone plugged in next to the headset doesn't take it
+                for serial in adbDevices(adb) {
+                    let p = Process()
+                    p.executableURL = URL(fileURLWithPath: adb)
+                    p.arguments = ["-s", serial, "reverse", "tcp:\(port)", "tcp:\(port)"]
+                    p.standardOutput = FileHandle.nullDevice
+                    p.standardError = FileHandle.nullDevice
+                    try? p.run()
+                    p.waitUntilExit()
+                }
+            }
+            sleep(2)
+        }
+    }
+
+    func adbDevices(_ adb: String) -> [String] {
+        let p = Process(), pipe = Pipe()
+        p.executableURL = URL(fileURLWithPath: adb)
+        p.arguments = ["devices"]
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return [] }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { line in
+            let f = line.split(whereSeparator: { $0 == "\t" || $0 == " " })
+            return f.count >= 2 && f[1] == "device" ? String(f[0]) : nil
+        }
+    }
+
+    func acceptLoop(_ lfd: Int32) {
+        while true {
+            let cfd = accept(lfd, nil, nil)
+            if cfd < 0 { continue }
+            var one: Int32 = 1, sndbuf: Int32 = 4 << 20
+            setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndbuf, socklen_t(MemoryLayout<Int32>.size))
+            lock.lock()
+            if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
+            fd = cfd
+            lock.unlock()
+            Thread { self.readLoop(cfd) }.start()
+        }
+    }
+
+    func readLoop(_ cfd: Int32) {
+        while true {
+            guard let h = readExact(cfd, 8) else { break }
+            let type = le32(h, 0), len = Int(le32(h, 4))
+            guard len < 64 << 20, let p = readExact(cfd, len) else { break }
+            switch Msg(rawValue: type) {
+            case .hello where p.count >= 16:
+                lock.lock()
+                eyeW = Int(le32(p, 4)); eyeH = Int(le32(p, 8)); hz = Float(bitPattern: le32(p, 12))
+                connected = true
+                forceKey = true
+                lock.broadcast()
+                lock.unlock()
+            case .tracking where p.count >= trackingSize:
+                lock.lock()
+                latest = Array(p[0..<trackingSize]); latestSeq = le64(p, 0)
+                lock.broadcast()
+                lock.unlock()
+            case .idrRequest:
+                lock.lock(); forceKey = true; lock.unlock()
+            case .stats:
+                lock.lock(); questStats = String(decoding: p, as: UTF8.self); lock.unlock()
+            default: break
+            }
+        }
+        lock.lock()
+        if fd == cfd { fd = -1; connected = false; latest = nil }
+        lock.broadcast()
+        lock.unlock()
+        close(cfd)
+    }
+
+    func send(_ type: Msg, _ payload: [UInt8]) {
+        var w = Writer()
+        w.u32(type.rawValue); w.u32(UInt32(payload.count)); w.d += payload
+        lock.lock(); let cfd = fd; lock.unlock()
+        guard cfd >= 0 else { return }
+        sendLock.lock(); defer { sendLock.unlock() }
+        if !w.d.withUnsafeBytes({ writeAll(cfd, $0) }) { Darwin.shutdown(cfd, SHUT_RDWR) }
+    }
+
+    func waitTracking(_ out: UnsafeMutableRawPointer, timeoutMs: Int) -> Int32 {
+        let deadline = Date(timeIntervalSinceNow: Double(timeoutMs) / 1000)
+        lock.lock(); defer { lock.unlock() }
+        while connected && latestSeq <= handedOutSeq {
+            if !lock.wait(until: deadline) { break }
+        }
+        guard let t = latest else { return -1 }
+        t.withUnsafeBytes { out.copyMemory(from: $0.baseAddress!, byteCount: trackingSize) }
+        if latestSeq > handedOutSeq { handedOutSeq = latestSeq; return 1 }
+        return 0
+    }
+
+    func makeEncoder(_ w: Int, _ h: Int) -> VTCompressionSession? {
+        let src: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelBufferWidthKey: w, kCVPixelBufferHeightKey: h,
+            kCVPixelBufferIOSurfacePropertiesKey: [CFString: Any](),
+        ]
+        var s: VTCompressionSession?
+        let spec: [CFString: Any] = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true]
+        guard VTCompressionSessionCreate(allocator: nil, width: Int32(w), height: Int32(h), codecType: kCMVideoCodecType_HEVC,
+                                         encoderSpecification: spec as CFDictionary, imageBufferAttributes: src as CFDictionary,
+                                         compressedDataAllocator: nil, outputCallback: nil, refcon: nil, compressionSessionOut: &s) == noErr,
+              let enc = s else { return nil }
+        let props: [CFString: Any] = [
+            kVTCompressionPropertyKey_RealTime: true,
+            kVTCompressionPropertyKey_AllowFrameReordering: false,
+            kVTCompressionPropertyKey_ProfileLevel: kVTProfileLevel_HEVC_Main_AutoLevel,
+            kVTCompressionPropertyKey_AverageBitRate: bitrate,
+            kVTCompressionPropertyKey_ExpectedFrameRate: hz,
+            kVTCompressionPropertyKey_MaxKeyFrameInterval: 100_000,
+            kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: true,
+            kVTCompressionPropertyKey_MaximizePowerEfficiency: false,
+            kVTCompressionPropertyKey_ColorPrimaries: kCVImageBufferColorPrimaries_ITU_R_709_2,
+            kVTCompressionPropertyKey_TransferFunction: kCVImageBufferTransferFunction_ITU_R_709_2,
+            kVTCompressionPropertyKey_YCbCrMatrix: kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+        ]
+        for (k, v) in props { VTSessionSetProperty(enc, key: k, value: v as CFTypeRef) }
+        VTCompressionSessionPrepareToEncodeFrames(enc)
+        return enc
+    }
+
+    /// pixels: BGRA, side by side (left eye | right eye). Returns 1 if queued, 0 if dropped, -1 if not connected.
+    func submit(_ pixels: UnsafeRawPointer, _ w: Int, _ h: Int, _ rowBytes: Int, _ tracking: UnsafeRawPointer, _ flags: UInt32) -> Int32 {
+        lock.lock()
+        guard connected else { lock.unlock(); return -1 }
+        if inFlight >= 2 { statDropped += 1; lock.unlock(); return 0 }
+        let key = forceKey
+        forceKey = false
+        inFlight += 1
+        lock.unlock()
+
+        if encoder == nil || encW != w || encH != h {
+            if let e = encoder { VTCompressionSessionCompleteFrames(e, untilPresentationTimeStamp: .invalid); VTCompressionSessionInvalidate(e) }
+            encoder = makeEncoder(w, h)
+            encW = w; encH = h
+        }
+        guard let enc = encoder, let pool = VTCompressionSessionGetPixelBufferPool(enc) else { finish(0, 0, 0); return 0 }
+        var pbOut: CVPixelBuffer?
+        CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pbOut)
+        guard let pb = pbOut else { finish(0, 0, 0); return 0 }
+
+        let t0 = nowNs()
+        CVPixelBufferLockBaseAddress(pb, [])
+        var src = vImage_Buffer(data: UnsafeMutableRawPointer(mutating: pixels), height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: rowBytes)
+        var yb = vImage_Buffer(data: CVPixelBufferGetBaseAddressOfPlane(pb, 0), height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 0))
+        var cb = vImage_Buffer(data: CVPixelBufferGetBaseAddressOfPlane(pb, 1), height: vImagePixelCount(h / 2), width: vImagePixelCount(w / 2), rowBytes: CVPixelBufferGetBytesPerRowOfPlane(pb, 1))
+        var perm: [UInt8] = [3, 2, 1, 0]  // BGRA in memory -> ARGB
+        vImageConvert_ARGB8888To420Yp8_CbCr8(&src, &yb, &cb, &convInfo, &perm, vImage_Flags(kvImageNoFlags))
+        CVPixelBufferUnlockBaseAddress(pb, [])
+        let t1 = nowNs()
+
+        var header = Writer()
+        let fid = frameId
+        frameId += 1
+        let trackingBytes = [UInt8](UnsafeRawBufferPointer(start: tracking, count: trackingSize))
+        let props: CFDictionary? = key ? [kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary : nil
+        let st = VTCompressionSessionEncodeFrame(enc, imageBuffer: pb, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
+                                                 duration: .invalid, frameProperties: props, infoFlagsOut: nil) { [self] status, _, sb in
+            let t2 = nowNs()
+            guard status == noErr, let sb else { finish(0, 0, 0); return }
+            let notSync = ((CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]])?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+            let bits = annexB(sb, keyframe: !notSync)
+            header.u64(fid)
+            header.u64(le64(trackingBytes, 0))
+            header.u32((notSync ? 0 : 1) | (flags & ~1))
+            header.u32(UInt32((t1 - t0) / 1000))
+            header.u32(UInt32((t2 - t1) / 1000))
+            header.u32(UInt32((nowNs() - t0) / 1000))
+            header.d += trackingBytes[viewsOffset..<(viewsOffset + 88)]
+            header.u32(UInt32(w)); header.u32(UInt32(h))
+            header.d += bits
+            send(.video, header.d)
+            finish(bits.count, Double(t1 - t0) / 1e6, Double(t2 - t1) / 1e6)
+        }
+        if st != noErr { finish(0, 0, 0); return 0 }
+        return 1
+    }
+
+    func finish(_ size: Int, _ convert: Double, _ encode: Double) {
+        lock.lock()
+        inFlight -= 1
+        if size > 0 { statFrames += 1; statBytes += size; statConvert += convert; statEncode += encode }
+        let now = nowNs()
+        if now - statStart >= 1_000_000_000 {
+            let secs = Double(now - statStart) / 1e9, n = Double(max(statFrames, 1))
+            macStats = String(format: "mac: %.0f fps sent, %d dropped | %.0f Mbit/s | convert %.1f ms | encode %.1f ms",
+                              Double(statFrames) / secs, statDropped, Double(statBytes) * 8 / 1e6 / secs, statConvert / n, statEncode / n)
+            statFrames = 0; statBytes = 0; statConvert = 0; statEncode = 0; statDropped = 0; statStart = now
+        }
+        lock.broadcast()
+        lock.unlock()
+    }
+
+    func haptic(_ hand: Int32, _ duration: Float, _ freq: Float, _ amp: Float) {
+        var w = Writer()
+        w.u32(UInt32(bitPattern: hand)); w.f32(duration); w.f32(freq); w.f32(amp)
+        send(.haptic, w.d)
+    }
+}
+
+// ------------------------------------------------------------------ C API
+@_cdecl("macvr_start")
+public func macvr_start(_ port: Int32, _ bitrateMbps: Int32) -> Int32 {
+    if MacVRServer.shared != nil { return 1 }
+    let s = MacVRServer(port: UInt16(port), bitrateMbps: Int(bitrateMbps))
+    guard s.start() else { return 0 }
+    MacVRServer.shared = s
+    return 1
+}
+
+/// out[0] = connected, out[1] = eye width, out[2] = eye height, out[3] = refresh rate * 100
+@_cdecl("macvr_status")
+public func macvr_status(_ out: UnsafeMutablePointer<Int32>) {
+    guard let s = MacVRServer.shared else { out[0] = 0; return }
+    s.lock.lock(); defer { s.lock.unlock() }
+    out[0] = s.connected ? 1 : 0
+    out[1] = Int32(s.eyeW); out[2] = Int32(s.eyeH); out[3] = Int32(s.hz * 100)
+}
+
+/// copies the newest Tracking message (272 bytes); 1 = new, 0 = no new one before the timeout (old copied), -1 = none
+@_cdecl("macvr_wait_tracking")
+public func macvr_wait_tracking(_ out: UnsafeMutableRawPointer, _ timeoutMs: Int32) -> Int32 {
+    MacVRServer.shared?.waitTracking(out, timeoutMs: Int(timeoutMs)) ?? -1
+}
+
+@_cdecl("macvr_submit")
+public func macvr_submit(_ pixels: UnsafeRawPointer, _ w: Int32, _ h: Int32, _ rowBytes: Int32, _ tracking: UnsafeRawPointer, _ flags: UInt32) -> Int32 {
+    MacVRServer.shared?.submit(pixels, Int(w), Int(h), Int(rowBytes), tracking, flags) ?? -1
+}
+
+@_cdecl("macvr_haptic")
+public func macvr_haptic(_ hand: Int32, _ duration: Float, _ freq: Float, _ amp: Float) {
+    MacVRServer.shared?.haptic(hand, duration, freq, amp)
+}
+
+/// writes "mac stats\nquest stats" as UTF-8 into out (NUL terminated)
+@_cdecl("macvr_stats")
+public func macvr_stats(_ out: UnsafeMutablePointer<CChar>, _ len: Int32) {
+    guard let s = MacVRServer.shared, len > 0 else { return }
+    s.lock.lock(); let text = s.macStats + "\n" + s.questStats; s.lock.unlock()
+    let bytes = Array(text.utf8.prefix(Int(len) - 1))
+    for (i, b) in bytes.enumerated() { out[i] = CChar(bitPattern: b) }
+    out[bytes.count] = 0
+}

@@ -23,6 +23,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/system_properties.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -299,18 +300,64 @@ static void handleHaptic(const std::vector<uint8_t>& buf) {
     xrApplyHapticFeedback(g.sess, &hi, (XrHapticBaseHeader*)&v);
 }
 
+// asks the local network for a Mac with Wi-Fi streaming switched on ("MACVR?" broadcast, answer "MACVR!" + u16 port)
+static bool discoverMac(int port, std::string& host, int& tcpPort) {
+    int u = socket(AF_INET, SOCK_DGRAM, 0);
+    if (u < 0) return false;
+    int one = 1;
+    setsockopt(u, SOL_SOCKET, SO_BROADCAST, &one, sizeof one);
+    timeval tv{0, 500000};
+    setsockopt(u, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    sockaddr_in b{};
+    b.sin_family = AF_INET;
+    b.sin_port = htons((uint16_t)port);
+    b.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    bool found = false;
+    if (sendto(u, "MACVR?", 6, 0, (sockaddr*)&b, sizeof b) == 6) {
+        uint8_t r[16];
+        sockaddr_in from{};
+        socklen_t fl = sizeof from;
+        ssize_t n = recvfrom(u, r, sizeof r, 0, (sockaddr*)&from, &fl);
+        if (n >= 8 && memcmp(r, "MACVR!", 6) == 0) {
+            char ip[INET_ADDRSTRLEN];
+            inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
+            host = ip;
+            tcpPort = r[6] | (r[7] << 8);
+            found = true;
+        }
+    }
+    close(u);
+    return found;
+}
+
+static int connectTo(const std::string& host, int port) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_port = htons((uint16_t)port);
+    inet_pton(AF_INET, host.c_str(), &a.sin_addr);
+    if (connect(fd, (sockaddr*)&a, sizeof a) != 0) { close(fd); return -1; }
+    return fd;
+}
+
 static void netThread() {
-    std::string host = prop("debug.macvr.host", "127.0.0.1");
+    // debug.macvr.host pins the Mac; else USB (adb reverse on localhost) first, then Wi-Fi discovery
+    std::string pinned = prop("debug.macvr.host", "");
     int port = atoi(prop("debug.macvr.port", "9944").c_str());
-    LOGI("network: connecting to %s:%d", host.c_str(), port);
+    LOGI("network: %s", pinned.empty() ? "USB, then Wi-Fi discovery" : ("pinned to " + pinned).c_str());
     std::vector<uint8_t> buf;
     for (;;) {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_port = htons((uint16_t)port);
-        inet_pton(AF_INET, host.c_str(), &a.sin_addr);
-        if (connect(fd, (sockaddr*)&a, sizeof a) != 0) { close(fd); usleep(1000000); continue; }
+        std::string host = pinned.empty() ? "127.0.0.1" : pinned;
+        int fd = connectTo(host, port);
+        if (fd < 0 && pinned.empty()) {
+            std::string found;
+            int foundPort = port;
+            if (discoverMac(port, found, foundPort)) {
+                host = found;
+                fd = connectTo(host, foundPort);
+            }
+        }
+        if (fd < 0) { usleep(1000000); continue; }
         int one = 1, rcv = 4 << 20;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
         setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv, sizeof rcv);
@@ -326,7 +373,7 @@ static void netThread() {
             if (!recvAll(fd, &mh, sizeof mh) || mh.length > (32u << 20)) break;
             buf.resize(mh.length);
             if (!recvAll(fd, buf.data(), mh.length)) break;
-            if (!announced) { LOGI("connected to Mac streamer"); announced = true; }
+            if (!announced) { LOGI("connected to Mac streamer at %s", host.c_str()); announced = true; }
             net.rxBytes += 8 + mh.length;
             if (mh.type == proto::VIDEO && mh.length > sizeof(proto::VideoHeader)) handleVideo(buf);
             else if (mh.type == proto::HAPTIC && mh.length >= sizeof(proto::Haptic)) handleHaptic(buf);

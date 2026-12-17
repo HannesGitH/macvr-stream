@@ -120,8 +120,22 @@ final class MacVRServer {
         vImageConvert_ARGBToYpCbCr_GenerateConversion(kvImage_ARGBToYpCbCrMatrix_ITU_R_709_2, &range, &convInfo, kvImageARGB8888, kvImage420Yp8_CbCr8, 0)
     }
 
+    // listening socket; wireless = listen on all interfaces and answer discovery broadcasts, else only localhost (USB via adb reverse)
+    var listenFd: Int32 = -1
+    var listenGen = 0
+    var wireless = false
+    var discoveryStarted = false
+
     func start() -> Bool {
         signal(SIGPIPE, SIG_IGN)
+        if let env = ProcessInfo.processInfo.environment["MACVR_LISTEN"], env != "127.0.0.1" { wireless = true }
+        guard openListener() else { return false }
+        if wireless { startDiscovery() }
+        Thread { self.adbLoop() }.start()
+        return true
+    }
+
+    func openListener() -> Bool {
         let lfd = socket(AF_INET, SOCK_STREAM, 0)
         var yes: Int32 = 1
         setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -129,13 +143,64 @@ final class MacVRServer {
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = port.bigEndian
-        let listenAddr = ProcessInfo.processInfo.environment["MACVR_LISTEN"] ?? "127.0.0.1"
-        inet_pton(AF_INET, listenAddr, &addr.sin_addr)
+        inet_pton(AF_INET, wireless ? "0.0.0.0" : "127.0.0.1", &addr.sin_addr)
         let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
         guard ok == 0, listen(lfd, 4) == 0 else { close(lfd); return false }
-        Thread { self.acceptLoop(lfd) }.start()
-        Thread { self.adbLoop() }.start()
+        lock.lock()
+        listenGen += 1
+        let gen = listenGen
+        listenFd = lfd
+        lock.unlock()
+        Thread { self.acceptLoop(lfd, gen) }.start()
         return true
+    }
+
+    /// switches between USB only and USB + Wi-Fi, while running
+    func setWireless(_ on: Bool) -> Bool {
+        lock.lock()
+        if wireless == on { lock.unlock(); return true }
+        wireless = on
+        let old = listenFd
+        listenGen += 1
+        listenFd = -1
+        // drop the current connection, the headset reconnects within a second over whatever is allowed now
+        if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
+        lock.unlock()
+        if old >= 0 { Darwin.shutdown(old, SHUT_RDWR); close(old) }
+        if on { startDiscovery() }
+        return openListener()
+    }
+
+    /// answers "MACVR?" UDP broadcasts from headsets on the local network with "MACVR!" + port, while wireless is on
+    func startDiscovery() {
+        lock.lock()
+        if discoveryStarted { lock.unlock(); return }
+        discoveryStarted = true
+        lock.unlock()
+        Thread {
+            let u = socket(AF_INET, SOCK_DGRAM, 0)
+            var yes: Int32 = 1
+            setsockopt(u, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = self.port.bigEndian
+            addr.sin_addr.s_addr = INADDR_ANY
+            let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(u, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+            guard ok == 0 else { close(u); return }
+            var buf = [UInt8](repeating: 0, count: 64)
+            while true {
+                var from = sockaddr_in()
+                var fromLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let n = withUnsafeMutablePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(u, &buf, buf.count, 0, $0, &fromLen) } }
+                if n < 0 { usleep(100_000); continue }
+                self.lock.lock(); let on = self.wireless; self.lock.unlock()
+                guard on, n >= 6, Array(buf[0..<6]) == Array("MACVR?".utf8) else { continue }
+                var reply = Array("MACVR!".utf8)
+                reply += [UInt8(self.port & 0xff), UInt8(self.port >> 8)]
+                _ = withUnsafePointer(to: &from) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(u, reply, reply.count, 0, $0, fromLen) } }
+            }
+        }.start()
     }
 
     // keeps "adb reverse" in place so the headset can reach us over USB, also after replugging the cable
@@ -177,10 +242,12 @@ final class MacVRServer {
         }
     }
 
-    func acceptLoop(_ lfd: Int32) {
+    func acceptLoop(_ lfd: Int32, _ gen: Int) {
         while true {
             let cfd = accept(lfd, nil, nil)
-            if cfd < 0 { continue }
+            lock.lock(); let current = listenGen == gen; lock.unlock()
+            if !current { if cfd >= 0 { close(cfd) }; return }
+            if cfd < 0 { usleep(10_000); continue }
             var one: Int32 = 1, sndbuf: Int32 = 4 << 20
             setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
             setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
@@ -363,6 +430,12 @@ public func macvr_start(_ port: Int32, _ bitrateMbps: Int32) -> Int32 {
     guard s.start() else { return 0 }
     MacVRServer.shared = s
     return 1
+}
+
+@_cdecl("macvr_set_wireless")
+public func macvr_set_wireless(_ on: Int32) -> Int32 {
+    guard let s = MacVRServer.shared else { return 0 }
+    return s.setWireless(on != 0) ? 1 : 0
 }
 
 /// out[0] = connected, out[1] = eye width, out[2] = eye height, out[3] = refresh rate * 100

@@ -30,16 +30,15 @@ Y menu (hold: keyboard). In menus: right trigger click, A right-click, right sti
 
 ## Wireless
 
-Should work, but it is untested and slower than the cable. Put the Mac and the Quest on the same network (5 GHz/Wi-Fi 6),
-then:
+Put the Mac and the Quest on the same network (5 GHz / Wi-Fi 6 recommended) and switch on
+**VR Settings > Quest Wi-Fi Streaming** in Minecraft (only shown on macOS). Then just open MacVR Stream on the Quest
+without a cable: the app tries USB first and otherwise asks the local network for a Mac with Wi-Fi streaming on
+(UDP broadcast on port 9944) and connects to it. macOS may ask whether Java may accept incoming connections or access
+the local network; allow it.
 
-```sh
-adb shell setprop debug.macvr.host 192.168.x.y   # the Mac's IP
-MACVR_LISTEN=0.0.0.0                              # environment variable for the game (e.g. in the launcher's instance settings)
--Dmacvr.bitrate=50                                # JVM argument, optional, if the Wi-Fi can't keep up with the default 100 Mbit/s
-```
-
-Restart the headset app afterwards. To go back to the cable: `adb shell setprop debug.macvr.host 127.0.0.1`.
+While the setting is on, anyone on your network could connect to the game, so leave it off on untrusted networks.
+If the Wi-Fi can't keep up, lower the bitrate with the JVM argument `-Dmacvr.bitrate=50`.
+To pin a specific Mac instead of discovery: `adb shell setprop debug.macvr.host 192.168.x.y`.
 
 ## Pieces
 
@@ -77,9 +76,9 @@ mac/build/streamer --bitrate 100
 Headset (`adb shell setprop ...`, then restart the app):
 - `debug.macvr.hz` - display refresh rate, default 72
 - `debug.macvr.scale` - per-eye resolution scale, default 1.0
-- `debug.macvr.host` / `debug.macvr.port` - where to connect, default 127.0.0.1:9944
+- `debug.macvr.host` / `debug.macvr.port` - pin the Mac to connect to (default: USB, then Wi-Fi discovery) and the port (9944)
 
-Game: JVM argument `-Dmacvr.bitrate=100` (Mbit/s), environment `MACVR_LISTEN` (listen address, default 127.0.0.1),
+Game: JVM argument `-Dmacvr.bitrate=100` (Mbit/s), environment `MACVR_LISTEN=0.0.0.0` (same as the Wi-Fi setting),
 `MACVR_ADB` (adb path). Stats are logged every 10 s (`MacStream` in latest.log).
 
 ## Performance (M4 Pro, Quest 3S, USB-C)

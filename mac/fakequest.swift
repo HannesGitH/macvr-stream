@@ -147,13 +147,32 @@ Thread {
     }
 }.start()
 
-DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { print("fakequest: done"); exit(0) }
+// audio (AUDIO messages): kept as raw 48 kHz stereo s16le, written at the end
+var audioPCM = Data()
+var audioMsgs = 0, audioPeak = 0
+
+DispatchQueue.global().asyncAfter(deadline: .now() + seconds) {
+    statLock.lock()
+    print("fakequest: audio \(audioMsgs) messages, \(audioPCM.count / 4) frames (\(String(format: "%.1f", Double(audioPCM.count / 4) / 48000)) s), peak \(audioPeak)")
+    try? audioPCM.write(to: URL(fileURLWithPath: outDir + "/fakequest_audio.raw"))
+    statLock.unlock()
+    print("fakequest: done"); exit(0)
+}
 
 var frameNo = 0
 send(4, [])
 while let h = readExact(8) {
     let type = le32(h, 0), len = Int(le32(h, 4))
     guard let p = readExact(len) else { break }
+    if type == 7 && len >= 12 {
+        let frames = Int(le32(p, 8))
+        statLock.lock()
+        audioMsgs += 1
+        audioPCM.append(contentsOf: p[12..<min(len, 12 + frames * 4)])
+        var i = 12
+        while i + 1 < min(len, 12 + frames * 4) { audioPeak = max(audioPeak, abs(Int(Int16(bitPattern: UInt16(p[i]) | UInt16(p[i + 1]) << 8)))); i += 2 }
+        statLock.unlock()
+    }
     if type == 3 && len > 128 {
         frameNo += 1
         let seq = le64(p, 8), flags = le32(p, 16)

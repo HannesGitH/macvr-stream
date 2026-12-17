@@ -24,6 +24,7 @@
 #include <sys/socket.h>
 #include <sys/system_properties.h>
 #include <sys/time.h>
+#include <aaudio/AAudio.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -300,6 +301,89 @@ static void handleHaptic(const std::vector<uint8_t>& buf) {
     xrApplyHapticFeedback(g.sess, &hi, (XrHapticBaseHeader*)&v);
 }
 
+// ---------------------------------------------------------------- audio
+// game audio from the Mac, played with AAudio from a jitter buffer (~50 ms)
+static struct {
+    std::mutex mu;
+    std::vector<int16_t> ring = std::vector<int16_t>(48000 * 2);  // 1 s stereo
+    size_t readPos = 0, writePos = 0, fill = 0;                     // in frames
+    bool primed = false;
+    AAudioStream* stream = nullptr;
+    int64_t lastStartTry = 0;
+} au;
+constexpr size_t AUDIO_TARGET = 2400, AUDIO_MAX = 7200;  // 50 ms target, trim above 150 ms
+
+static aaudio_data_callback_result_t audioCallback(AAudioStream*, void*, void* data, int32_t frames) {
+    auto* out = (int16_t*)data;
+    std::lock_guard<std::mutex> l(au.mu);
+    size_t cap = au.ring.size() / 2;
+    if (!au.primed && au.fill >= AUDIO_TARGET) au.primed = true;
+    for (int32_t i = 0; i < frames; i++) {
+        if (au.primed && au.fill > 0) {
+            out[2 * i] = au.ring[2 * au.readPos];
+            out[2 * i + 1] = au.ring[2 * au.readPos + 1];
+            au.readPos = (au.readPos + 1) % cap;
+            au.fill--;
+        } else {
+            out[2 * i] = out[2 * i + 1] = 0;
+            au.primed = false;  // underrun: wait until the buffer is filled again
+        }
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+
+static void audioError(AAudioStream*, void*, aaudio_result_t err) {
+    LOGI("audio stream error %d, reopening", err);
+    std::lock_guard<std::mutex> l(au.mu);
+    au.stream = nullptr;  // leaked on purpose, closing it from the error callback is not allowed
+}
+
+static void ensureAudioStream() {
+    if (au.stream) return;
+    int64_t now = (int64_t)time(nullptr);
+    if (now - au.lastStartTry < 1) return;
+    au.lastStartTry = now;
+    AAudioStreamBuilder* b = nullptr;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
+    AAudioStreamBuilder_setSampleRate(b, 48000);
+    AAudioStreamBuilder_setChannelCount(b, 2);
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setPerformanceMode(b, AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+    AAudioStreamBuilder_setUsage(b, AAUDIO_USAGE_GAME);
+    AAudioStreamBuilder_setDataCallback(b, audioCallback, nullptr);
+    AAudioStreamBuilder_setErrorCallback(b, audioError, nullptr);
+    AAudioStream* s = nullptr;
+    if (AAudioStreamBuilder_openStream(b, &s) == AAUDIO_OK && AAudioStream_requestStart(s) == AAUDIO_OK) {
+        au.stream = s;
+        LOGI("audio: %d Hz, %d ch, burst %d frames", AAudioStream_getSampleRate(s), AAudioStream_getChannelCount(s),
+             AAudioStream_getFramesPerBurst(s));
+    } else if (s) {
+        AAudioStream_close(s);
+    }
+    AAudioStreamBuilder_delete(b);
+}
+
+static void handleAudio(const std::vector<uint8_t>& buf) {
+    proto::AudioHeader h;
+    memcpy(&h, buf.data(), sizeof h);
+    if (h.channels != 2 || buf.size() < sizeof h + (size_t)h.frames * 4) return;
+    ensureAudioStream();
+    const auto* pcm = (const int16_t*)(buf.data() + sizeof h);
+    std::lock_guard<std::mutex> l(au.mu);
+    size_t cap = au.ring.size() / 2;
+    for (uint32_t i = 0; i < h.frames; i++) {
+        au.ring[2 * au.writePos] = pcm[2 * i];
+        au.ring[2 * au.writePos + 1] = pcm[2 * i + 1];
+        au.writePos = (au.writePos + 1) % cap;
+        if (au.fill < cap) au.fill++; else au.readPos = (au.readPos + 1) % cap;
+    }
+    if (au.fill > AUDIO_MAX) {  // too much latency built up (clock drift, a stall): skip ahead
+        size_t skip = au.fill - AUDIO_TARGET;
+        au.readPos = (au.readPos + skip) % cap;
+        au.fill -= skip;
+    }
+}
+
 // asks the local network for a Mac with Wi-Fi streaming switched on ("MACVR?" broadcast, answer "MACVR!" + u16 port)
 static bool discoverMac(int port, std::string& host, int& tcpPort) {
     int u = socket(AF_INET, SOCK_DGRAM, 0);
@@ -377,6 +461,7 @@ static void netThread() {
             net.rxBytes += 8 + mh.length;
             if (mh.type == proto::VIDEO && mh.length > sizeof(proto::VideoHeader)) handleVideo(buf);
             else if (mh.type == proto::HAPTIC && mh.length >= sizeof(proto::Haptic)) handleHaptic(buf);
+            else if (mh.type == proto::AUDIO && mh.length >= sizeof(proto::AudioHeader)) handleAudio(buf);
         }
         net.connected = false;
         { std::lock_guard<std::mutex> l(net.mu); net.fd = -1; }

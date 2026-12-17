@@ -9,7 +9,7 @@ import Darwin
 import Foundation
 import VideoToolbox
 
-enum Msg: UInt32 { case hello = 1, tracking, video, idrRequest, stats, haptic }
+enum Msg: UInt32 { case hello = 1, tracking, video, idrRequest, stats, haptic, audio }
 private let trackingSize = 272
 private let viewsOffset = 24  // Tracking.views starts after seq, sampleTime, targetTime
 
@@ -436,6 +436,18 @@ public func macvr_start(_ port: Int32, _ bitrateMbps: Int32) -> Int32 {
 public func macvr_set_wireless(_ on: Int32) -> Int32 {
     guard let s = MacVRServer.shared else { return 0 }
     return s.setWireless(on != 0) ? 1 : 0
+}
+
+/// sends interleaved 48 kHz stereo 16 bit PCM to the headset (AUDIO message), dropped when none is connected
+@_cdecl("macvr_audio")
+public func macvr_audio(_ pcm: UnsafePointer<Int16>, _ frames: Int32) {
+    guard let s = MacVRServer.shared, frames > 0 else { return }
+    s.lock.lock(); let c = s.connected; s.lock.unlock()
+    guard c else { return }
+    var w = Writer()
+    w.u32(48000); w.u32(2); w.u32(UInt32(frames))
+    w.d += UnsafeRawBufferPointer(start: pcm, count: Int(frames) * 4)
+    s.send(.audio, w.d)
 }
 
 /// out[0] = connected, out[1] = eye width, out[2] = eye height, out[3] = refresh rate * 100

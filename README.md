@@ -24,6 +24,8 @@ It has two parts:
 
 The mod runs `adb reverse` on every connected device every 2 s while no headset is connected, so replugging the cable
 just reconnects. While the headset is not connected the game shows the normal desktop view.
+Game sound plays in the headset while it is connected (the sound engine switches to an OpenAL loopback device and
+streams 48 kHz stereo PCM next to the video) and on the Mac otherwise.
 Controls are Vivecraft's default Oculus Touch bindings: right trigger attack, A use/place, B radial menu,
 left trigger teleport, left stick move (click: jump), right stick turn (click: sneak), grips hotbar, X inventory,
 Y menu (hold: keyboard). In menus: right trigger click, A right-click, right stick scroll.
@@ -44,7 +46,8 @@ To pin a specific Mac instead of discovery: `adb shell setprop debug.macvr.host 
 
 - `protocol/protocol.h` - wire format (TCP, Quest = client, Mac = server, port 9944)
 - `quest/` - native OpenXR app: sends tracking every frame, decodes HEVC with MediaCodec,
-  submits each frame posed where the Mac rendered it (the runtime's timewarp corrects the rest)
+  submits each frame posed where the Mac rendered it (the runtime's timewarp corrects the rest), plays the audio with AAudio
+  from a ~50 ms jitter buffer
 - `mac/MacVRCore.swift` -> `libmacvr.dylib` - server, BGRA->NV12 (vImage), VideoToolbox HEVC encoding, used by the mod
 - `mac/streamer.swift` - standalone test: renders a wireframe room instead of Minecraft
 - `mac/fakequest.swift` - stands in for the headset on the Mac (decodes, saves PNGs), for testing without a Quest

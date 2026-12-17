@@ -16,6 +16,7 @@ enum MsgType : uint32_t {
     IDR_REQUEST = 4,  // Quest -> Mac: empty, asks for a keyframe
     STATS = 5,        // Quest -> Mac: UTF-8 text, once per second
     HAPTIC = 6,       // Mac -> Quest: Haptic
+    AUDIO = 7,        // Mac -> Quest: AudioHeader followed by interleaved signed 16 bit PCM
 };
 
 struct MsgHeader { uint32_t type; uint32_t length; };
@@ -58,6 +59,8 @@ struct VideoHeader {
     uint32_t width;        // size of the side-by-side image (both eyes)
     uint32_t height;
 };
+
+struct AudioHeader { uint32_t sampleRate; uint32_t channels; uint32_t frames; };
 
 struct Haptic { uint32_t hand; float durationSeconds; float frequency; float amplitude; };  // hand: 0 = left, 1 = right
 

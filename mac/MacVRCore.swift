@@ -98,6 +98,9 @@ final class MacVRServer {
     var lastDecrease: UInt64 = 0
     var lastReason = ""
     var abrDropped = 0
+    var netAvg = 0.0, decodeAvg = 0.0   // smoothed over ~0.3 s
+    var queueStrikes = 0, netStrikes = 0, lastUnsent = 0
+    var linkBitrate = Int.max   // what the link carried when the send queue last backed up
 
     let lock = NSCondition()
     // connection
@@ -285,6 +288,7 @@ final class MacVRServer {
                 eyeW = Int(le32(p, 4)); eyeH = Int(le32(p, 8)); hz = Float(bitPattern: le32(p, 12))
                 connected = true
                 forceKey = true
+                resetAdaptive()
                 lock.broadcast()
                 lock.unlock()
             case .tracking where p.count >= trackingSize:
@@ -326,34 +330,61 @@ final class MacVRServer {
         return getsockopt(cfd, SOL_SOCKET, SO_NWRITE, &v, &len) == 0 ? Int(v) : 0
     }
 
-    /// adaptive bitrate, ~10 times a second: down 20 % when the headset decodes too slowly, transfers take longer than the
-    /// link's baseline, the send queue fills up or frames get lost; otherwise slowly back up to the maximum
+    /// adaptive bitrate, ~10 times a second. Lowers it when the headset decodes too slowly, a backlog builds up in the
+    /// send queue, frames get lost, or the transfer time stays well above the link's baseline; otherwise slowly back up
+    /// to the maximum. Wi-Fi has a higher and jumpier transfer time than USB at any bitrate, so single spikes and a steady
+    /// higher delay don't count, only a sustained rise or a backlog that stays.
     func onFeedback(decode: Double, network: Double, frames: Int, lost: Int) {
         let unsent = unsentBytes()
         lock.lock(); defer { lock.unlock() }
         let now = nowNs()
-        if frames > 0 && network > 0 {
-            netHistory.append(network)
-            if netHistory.count > 50 { netHistory.removeFirst() }
+        if frames > 0 {
+            if network > 0 {
+                netHistory.append(network)
+                if netHistory.count > 100 { netHistory.removeFirst() }
+                netAvg = netAvg == 0 ? network : netAvg * 0.7 + network * 0.3
+            }
+            decodeAvg = decodeAvg == 0 ? decode : decodeAvg * 0.7 + decode * 0.3
         }
         let base = netHistory.min() ?? network
         let avgFrameBytes = Double(targetBitrate) / 8 / Double(max(hz, 30))
-        var reason = ""
-        if frames > 0 && decode > 11.5 { reason = String(format: "decode %.1f ms", decode) }
-        else if netHistory.count >= 10 && network > base + 6 { reason = String(format: "network %.1f ms (base %.1f)", network, base) }
-        else if Double(unsent) > avgFrameBytes * 1.5 { reason = "send queue \(unsent / 1024) KB" }
-        else if lost > 1 { reason = "\(lost) frames lost on the headset" }
-        else if abrDropped > 1 { reason = "encoder busy" }
+        // a few frames waiting in the socket are normal on Wi-Fi; one that stays means the link carries less than we send
+        // (and only while it doesn't drain: after a decrease the old backlog takes a moment to go out)
+        queueStrikes = Double(unsent) > max(avgFrameBytes * 4, 300_000) && Double(unsent) > Double(lastUnsent) * 0.9 ? queueStrikes + 1 : 0
+        lastUnsent = unsent
+        netStrikes = netHistory.count >= 20 && netAvg > base + max(8, base) ? netStrikes + 1 : 0
+        var reason = "", factor = 0.8, linkLimited = false
+        if frames > 0 && decodeAvg > 12.5 { reason = String(format: "decode %.1f ms", decodeAvg) }
+        else if queueStrikes >= 4 { reason = "send queue \(unsent / 1024) KB"; linkLimited = true }
+        else if lost > 2 { reason = "\(lost) frames lost on the headset" }
+        else if abrDropped > 2 { reason = "encoder busy" }
+        // delay alone never pushes the bitrate below 30 % of the maximum: a lower bitrate doesn't make Wi-Fi faster
+        else if netStrikes >= 8 && targetBitrate > maxBitrate * 3 / 10 {
+            reason = String(format: "network %.1f ms (base %.1f)", netAvg, base); factor = 0.9
+        }
         abrDropped = 0
         if !reason.isEmpty {
             if now - lastDecrease > 300_000_000 {
-                targetBitrate = max(minBitrate, Int(Double(targetBitrate) * 0.8))
+                targetBitrate = max(minBitrate, Int(Double(targetBitrate) * factor))
                 lastDecrease = now
                 lastReason = reason
+                queueStrikes = 0; netStrikes = 0
+                if linkLimited { linkBitrate = targetBitrate }
             }
         } else if now - lastDecrease > 2_000_000_000 {
-            targetBitrate = min(maxBitrate, targetBitrate + maxBitrate / 50)
+            // quickly back to what the link carried, then probe above it slowly (~3 % of the maximum per second)
+            let step = targetBitrate < linkBitrate * 9 / 10 ? maxBitrate / 50 : maxBitrate / 300
+            targetBitrate = min(maxBitrate, targetBitrate + step)
+            linkBitrate = max(linkBitrate, targetBitrate)
         }
+    }
+
+    /// a new connection may be a different link (USB or Wi-Fi): forget what was learnt about the old one
+    func resetAdaptive() {
+        netHistory.removeAll(); netAvg = 0; decodeAvg = 0; queueStrikes = 0; netStrikes = 0; lastUnsent = 0
+        linkBitrate = maxBitrate
+        targetBitrate = min(maxBitrate, 100_000_000)
+        lastDecrease = 0
     }
 
     func send(_ type: Msg, _ payload: [UInt8]) {

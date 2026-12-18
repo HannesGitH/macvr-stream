@@ -91,9 +91,20 @@ Game: JVM argument `-Dmacvr.bitrate=150` (Mbit/s, the ceiling of the adaptive bi
 ## Adaptive bitrate
 
 The bitrate setting is a ceiling. About 10 times a second the headset reports its decode time, transfer time and lost
-frames; the Mac lowers the bitrate by 20 % when decoding takes longer than 11.5 ms, transfers take 6 ms longer than the
-link's baseline, the send queue fills up or frames get lost, and otherwise raises it slowly back to the ceiling. It also
-corrects for the encoder missing its average (it overshoots a lot at low frame rates). The current target is in the stats.
+frames, and the Mac adjusts the bitrate:
+
+- down 20 % when decoding takes longer than 12.5 ms (smoothed), frames get lost or the encoder falls behind;
+- down 20 % when more than ~4 frames (at least 300 KB) stay in the send queue for 0.4 s without draining, which is
+  what a Wi-Fi link that carries less than we send looks like;
+- down 10 % when the transfer time stays far above the connection's baseline for almost a second, but never below 30 % of
+  the ceiling for that reason alone: Wi-Fi is slower and jumpier than USB at any bitrate, and blurring the image
+  doesn't fix that;
+- otherwise up again after 2 s: quickly back to what the link last carried, then slowly above it.
+
+Each new connection starts over at 100 Mbit/s and relearns the link. It also corrects for the encoder missing its average
+(it overshoots a lot at low frame rates). The current target and the reason for the last decrease are in the stats.
+`fakequest` can pretend a Wi-Fi link: `FAKE_NET_MS=15` reports a jittery transfer time, `FAKE_LINK_MBIT=60` reads no
+faster than such a link, `FAKE_DECODE_MS` a slow decoder.
 
 ## Performance (M4 Pro, Quest 3S, USB-C)
 

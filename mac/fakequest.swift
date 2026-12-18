@@ -143,12 +143,17 @@ func decode(_ bits: [UInt8], key: Bool, frameNo: Int) {
 
 // FEEDBACK like the Quest app, 10 times a second; FAKE_DECODE_MS pretends a slow decoder to exercise the adaptive bitrate
 let fakeDecode = Float(ProcessInfo.processInfo.environment["FAKE_DECODE_MS"] ?? "") ?? 6
+// FAKE_NET_MS reports a jittery Wi-Fi-like transfer time, FAKE_LINK_MBIT reads no faster than that link would carry
+let fakeNet = Float(ProcessInfo.processInfo.environment["FAKE_NET_MS"] ?? "") ?? 0
+let fakeLink = Double(ProcessInfo.processInfo.environment["FAKE_LINK_MBIT"] ?? "") ?? 0
+var linkClock = Date()
 Thread {
     var lastDecoded = 0
     while true {
         usleep(100_000)
         statLock.lock(); let d = decodedTotal; statLock.unlock()
-        var w = W(); w.f32(fakeDecode); w.f32(1.5); w.u32(UInt32(d - lastDecoded)); w.u32(0)
+        let net: Float = fakeNet > 0 ? fakeNet * Float.random(in: 0.6...1.4) * (Int.random(in: 0..<10) == 0 ? 2.5 : 1) : 1.5
+        var w = W(); w.f32(fakeDecode); w.f32(net); w.u32(UInt32(d - lastDecoded)); w.u32(0)
         lastDecoded = d
         send(8, w.d)
     }
@@ -184,6 +189,11 @@ send(4, [])
 while let h = readExact(8) {
     let type = le32(h, 0), len = Int(le32(h, 4))
     guard let p = readExact(len) else { break }
+    if fakeLink > 0 {
+        linkClock = max(linkClock, Date(timeIntervalSinceNow: -0.03)).addingTimeInterval(Double(len + 8) * 8 / (fakeLink * 1e6))
+        let wait = linkClock.timeIntervalSinceNow
+        if wait > 0 { usleep(UInt32(wait * 1e6)) }
+    }
     if type == 7 && len >= 12 {
         let frames = Int(le32(p, 8))
         statLock.lock()
